@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   verify:
@@ -32,8 +33,42 @@ jobs:
             exit 1
           fi
 
-      - name: Run tests
-        run: go test ./...
+      - name: Run tests with coverage
+        id: coverage
+        shell: bash
+        run: |
+          go test -coverprofile=coverage.out ./... | tee coverage-packages.txt
+          total="$(go tool cover -func=coverage.out | awk '$1 == "total:" { print $3 }')"
+          {
+            echo 'report<<COVERAGE_REPORT'
+            echo '## Go test coverage'
+            echo
+            echo "**Overall coverage: ${total:-unknown}**"
+            echo
+            echo '```text'
+            cat coverage-packages.txt
+            echo '```'
+            echo 'COVERAGE_REPORT'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run go vet
         run: go vet ./...
+
+      - name: Comment coverage on pull request
+        if: ${{ always() && github.event_name == 'pull_request' && steps.coverage.outputs.report != '' }}
+        uses: actions/github-script@v9
+        env:
+          COVERAGE_REPORT: ${{ steps.coverage.outputs.report }}
+        with:
+          script: |
+            const marker = '<!-- go-coverage-report -->';
+            const body = `${marker}\n${process.env.COVERAGE_REPORT}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const previous = comments.find(comment => comment.user.type === 'Bot' && comment.body.includes(marker));
+            if (previous) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
