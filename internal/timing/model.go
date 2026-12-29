@@ -174,9 +174,11 @@ func NewState(session string, drivers []Driver) *State {
 }
 func Restore(snapshot Snapshot) *State {
 	s := NewState(snapshot.SessionKey, nil)
-	s.snapshot = snapshot
-	s.snapshot.Drivers = nil
-	for _, driver := range snapshot.Drivers {
+	copied := cloneSnapshot(snapshot)
+	drivers := copied.Drivers
+	copied.Drivers = nil
+	s.snapshot = copied
+	for _, driver := range drivers {
 		copy := driver
 		s.byNumber[driver.Number] = &copy
 		s.lastApplied[driver.Number] = snapshot.SessionTimeMS
@@ -191,14 +193,16 @@ func Restore(snapshot Snapshot) *State {
 func (s *State) Replace(snapshot Snapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot = snapshot
-	s.snapshot.Drivers = nil
+	copied := cloneSnapshot(snapshot)
+	drivers := copied.Drivers
+	copied.Drivers = nil
+	s.snapshot = copied
 	s.byNumber = make(map[int]*Entry, len(snapshot.Drivers))
 	s.lastApplied = make(map[int]int64, len(snapshot.Drivers))
 	s.currentLap = make(map[int]int, len(snapshot.Drivers))
 	s.stintStartLap = make(map[int]int, len(snapshot.Drivers))
 	s.tyreAgeAtStart = make(map[int]int, len(snapshot.Drivers))
-	for _, driver := range snapshot.Drivers {
+	for _, driver := range drivers {
 		copy := driver
 		s.byNumber[driver.Number] = &copy
 		s.lastApplied[driver.Number] = snapshot.SessionTimeMS
@@ -212,8 +216,6 @@ func (s *State) Replace(snapshot Snapshot) {
 func (s *State) Apply(e Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot.SessionTimeMS = e.SessionTimeMS
-	s.snapshot.Events++
 	driver := 0
 	switch e.Kind {
 	case "position":
@@ -230,6 +232,10 @@ func (s *State) Apply(e Event) {
 	if driver != 0 && e.SessionTimeMS < s.lastApplied[driver] {
 		return
 	}
+	if e.SessionTimeMS > s.snapshot.SessionTimeMS {
+		s.snapshot.SessionTimeMS = e.SessionTimeMS
+	}
+	s.snapshot.Events++
 	if driver != 0 {
 		s.lastApplied[driver] = e.SessionTimeMS
 	}
@@ -285,6 +291,29 @@ func (s *State) Apply(e Event) {
 			s.snapshot.Weather = &weather
 		}
 	}
+}
+
+func cloneSnapshot(snapshot Snapshot) Snapshot {
+	copy := snapshot
+	copy.Drivers = make([]Entry, len(snapshot.Drivers))
+	for i, driver := range snapshot.Drivers {
+		copy.Drivers[i] = cloneEntry(driver)
+	}
+	if snapshot.Banner != nil {
+		banner := *snapshot.Banner
+		copy.Banner = &banner
+	}
+	if snapshot.Weather != nil {
+		weather := *snapshot.Weather
+		copy.Weather = &weather
+	}
+	return copy
+}
+
+func cloneEntry(entry Entry) Entry {
+	copy := entry
+	copy.PositionHistory = append([]PositionPoint(nil), entry.PositionHistory...)
+	return copy
 }
 
 func (s *State) SetSessionInfo(cache Cache) {
@@ -371,12 +400,10 @@ func (s *State) recordPosition(driver, position int) {
 func (s *State) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := s.snapshot
+	out := cloneSnapshot(s.snapshot)
 	out.Drivers = make([]Entry, 0, len(s.byNumber))
 	for _, d := range s.byNumber {
-		copy := *d
-		copy.PositionHistory = append([]PositionPoint(nil), d.PositionHistory...)
-		out.Drivers = append(out.Drivers, copy)
+		out.Drivers = append(out.Drivers, cloneEntry(*d))
 	}
 	sort.Slice(out.Drivers, func(i, j int) bool {
 		a, b := out.Drivers[i], out.Drivers[j]
